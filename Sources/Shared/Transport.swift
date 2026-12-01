@@ -98,8 +98,14 @@ public final class FramedConnection {
     private var buf = Data()
     private let lock = NSLock()
 
-    // Backpressure tracker: indicates whether a previous video packet is still in flight
-    public var isBusySending = false
+    // Backpressure tracker: number of MSG_VIDEO frames currently in flight in NWConnection
+    private let sendLock = NSLock()
+    private var _pendingVideoSends: Int = 0
+    public var pendingVideoSends: Int {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        return _pendingVideoSends
+    }
 
     public init(_ connection: NWConnection) {
         self.connection = connection
@@ -112,7 +118,19 @@ public final class FramedConnection {
         msg.append(type)
         msg.append(payload)
 
-        connection.send(content: msg, completion: .contentProcessed { error in
+        let isVideo = (type == MSG_VIDEO)
+        if isVideo {
+            sendLock.lock()
+            _pendingVideoSends += 1
+            sendLock.unlock()
+        }
+
+        connection.send(content: msg, completion: .contentProcessed { [weak self] error in
+            if isVideo, let self = self {
+                self.sendLock.lock()
+                self._pendingVideoSends = max(0, self._pendingVideoSends - 1)
+                self.sendLock.unlock()
+            }
             completion?(error)
         })
     }

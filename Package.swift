@@ -40,7 +40,7 @@ let package = Package(
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("CoreMedia"),
                 .linkedFramework("CoreVideo"),
-                .linkedFramework("AVFoundation"),
+                .linkedFramework("QuartzCore"),
                 .linkedFramework("Network"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("CoreGraphics"),

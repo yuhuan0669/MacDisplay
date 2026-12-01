@@ -1,10 +1,11 @@
 import Foundation
 import Network
-import AVFoundation
 import CoreMedia
 import CoreVideo
 import VideoToolbox
+import QuartzCore
 import AppKit
+import os.log
 import Shared
 
 // MARK: - App Entry
@@ -17,7 +18,7 @@ app.run()
 
 // MARK: - Interactive Video View
 class VideoContainerView: NSView {
-    let displayLayer = AVSampleBufferDisplayLayer()
+    let videoLayer = CALayer()
     var floatingBar: NSView!
     var floatingScaleBtn: NSButton!
     var floatingCloseBtn: NSButton!
@@ -27,24 +28,13 @@ class VideoContainerView: NSView {
         super.init(frame: frame)
         wantsLayer = true
 
-        displayLayer.frame = bounds
-        displayLayer.videoGravity = .resizeAspect
-        displayLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        displayLayer.preventsDisplaySleepDuringVideoPlayback = true
+        videoLayer.frame = bounds
+        videoLayer.contentsGravity = .resizeAspect
+        videoLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        videoLayer.backgroundColor = NSColor.black.cgColor
+        videoLayer.isOpaque = true
 
-        var timebase: CMTimebase?
-        CMTimebaseCreateWithSourceClock(
-            allocator: kCFAllocatorDefault,
-            sourceClock: CMClockGetHostTimeClock(),
-            timebaseOut: &timebase
-        )
-        if let tb = timebase {
-            displayLayer.controlTimebase = tb
-            CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
-            CMTimebaseSetRate(tb, rate: 1.0)
-        }
-
-        layer?.addSublayer(displayLayer)
+        layer?.addSublayer(videoLayer)
 
         setupFloatingControls()
     }
@@ -81,10 +71,10 @@ class VideoContainerView: NSView {
     @objc func toggleScaleMode() {
         isStretched.toggle()
         if isStretched {
-            displayLayer.videoGravity = .resize
+            videoLayer.contentsGravity = .resize
             floatingScaleBtn.title = "等比居中"
         } else {
-            displayLayer.videoGravity = .resizeAspect
+            videoLayer.contentsGravity = .resizeAspect
             floatingScaleBtn.title = "填满屏幕"
         }
     }
@@ -102,13 +92,13 @@ class VideoContainerView: NSView {
 
     @objc func setAspect() {
         isStretched = false
-        displayLayer.videoGravity = .resizeAspect
+        videoLayer.contentsGravity = .resizeAspect
         floatingScaleBtn.title = "填满屏幕"
     }
 
     @objc func setStretch() {
         isStretched = true
-        displayLayer.videoGravity = .resize
+        videoLayer.contentsGravity = .resize
         floatingScaleBtn.title = "等比居中"
     }
 
@@ -163,11 +153,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: ReceiverWindow!
     var videoView: VideoContainerView!
     var client: DisplayClient!
+    private var activityToken: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical, .idleDisplaySleepDisabled],
+            reason: "MacDisplay active remote display receiver"
+        )
         setupMainMenu()
         setupWindow()
-        client = DisplayClient(layer: videoView.displayLayer)
+        client = DisplayClient(layer: videoView.videoLayer)
         client.start()
     }
 
@@ -238,23 +233,36 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
-// MARK: - Network Client
+// MARK: - Network Client & Zero-Bloat Hardware Decoder
 class DisplayClient {
-    private let layer: AVSampleBufferDisplayLayer
+    private let videoLayer: CALayer
     private var browser: NWBrowser?
     private var framed: FramedConnection?
     private var formatDesc: CMVideoFormatDescription?
     private var lastFormatPayload: Data?
+    private var decompressionSession: VTDecompressionSession?
+    private let decodeQueue = DispatchQueue(label: "com.macdisplay.decode", qos: .userInteractive)
+
+    // Latest-frame slot (keeps at most 1 decoded frame pending for VSYNC presentation)
+    private let frameLock = NSLock()
+    private var pendingPixelBuffer: CVPixelBuffer?
+    private var displayedPixelBuffer: CVPixelBuffer?
+    private var isSwapScheduled = false
+
+    // Diagnostics
     private var frameCount: Int64 = 0
+    private var decodedWindow: Int64 = 0
+    private var displayedWindow: Int64 = 0
+    private var overwrittenWindow: Int64 = 0
+    private var totalDecodeMs: Double = 0
+    private var maxDecodeMs: Double = 0
     private var minLatencyMs: Int64 = Int64.max
     private var lastLatencyResetTime: Double = 0
     private var lastLogTime: Double = 0
-    private var lastPTS: CMTime = .invalid
-    private let frameDuration = CMTime(value: 1, timescale: 60)
     private var isConnected = false
 
-    init(layer: AVSampleBufferDisplayLayer) {
-        self.layer = layer
+    init(layer: CALayer) {
+        self.videoLayer = layer
     }
 
     func start() {
@@ -344,11 +352,19 @@ class DisplayClient {
     private func cleanupAndRestart() {
         isConnected = false
         framed = nil
-        formatDesc = nil
-        lastFormatPayload = nil
-        lastPTS = .invalid
-        DispatchQueue.main.async { [weak self] in
-            self?.layer.flush()
+        frameLock.lock()
+        pendingPixelBuffer = nil
+        isSwapScheduled = false
+        frameLock.unlock()
+
+        decodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.formatDesc = nil
+            self.lastFormatPayload = nil
+            if let session = self.decompressionSession {
+                VTDecompressionSessionInvalidate(session)
+                self.decompressionSession = nil
+            }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak self] in
             self?.start()
@@ -359,19 +375,54 @@ class DisplayClient {
         switch type {
         case MSG_CONFIG:
             guard let cfg = DisplayConfig(data: payload) else { return }
-            print("Config: \(cfg.width)×\(cfg.height) @\(cfg.fps)fps")
-            fflush(stdout)
+            os_log("Config: %u×%u @%ufps", cfg.width, cfg.height, cfg.fps)
         case MSG_FORMAT:
-            handleFormat(payload)
+            decodeQueue.async { [weak self] in
+                self?.handleFormat(payload)
+            }
         case MSG_VIDEO:
-            handleVideo(payload)
+            decodeQueue.async { [weak self] in
+                self?.handleVideo(payload)
+            }
         default:
             break
         }
     }
 
+    private func setupDecompressionSession(for fmt: CMVideoFormatDescription) {
+        if let existing = decompressionSession {
+            VTDecompressionSessionInvalidate(existing)
+            decompressionSession = nil
+        }
+
+        let decoderSpec: [CFString: Any] = [
+            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue as Any
+        ]
+        let destAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA as CFNumber,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+
+        var session: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: fmt,
+            decoderSpecification: decoderSpec as CFDictionary,
+            imageBufferAttributes: destAttrs as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &session
+        )
+        if status == noErr, let s = session {
+            VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            self.decompressionSession = s
+            os_log("Created VTDecompressionSession (Hardware HEVC -> 32BGRA IOSurface, RealTime)")
+        } else {
+            os_log("VTDecompressionSessionCreate failed: %d", status)
+        }
+    }
+
     private func handleFormat(_ payload: Data) {
-        if let last = lastFormatPayload, last == payload, formatDesc != nil {
+        if let last = lastFormatPayload, last == payload, formatDesc != nil, decompressionSession != nil {
             return
         }
         guard payload.count >= 1 else { return }
@@ -422,16 +473,19 @@ class DisplayClient {
         if err == noErr, let d = desc {
             self.formatDesc = d
             self.lastFormatPayload = payload
-            print("Updated HEVC FormatDesc successfully (\(count) parameter sets: VPS/SPS/PPS)")
-            fflush(stdout)
+            setupDecompressionSession(for: d)
+            os_log("Updated HEVC FormatDesc (%d parameter sets: VPS/SPS/PPS)", count)
         } else {
-            print("HEVC FormatDesc error: \(err)")
-            fflush(stdout)
+            os_log("HEVC FormatDesc error: %d", err)
         }
     }
 
     private func handleVideo(_ payload: Data) {
         guard let fmt = formatDesc else { return }
+        if decompressionSession == nil {
+            setupDecompressionSession(for: fmt)
+        }
+        guard let session = decompressionSession else { return }
         guard payload.count > 8 else { return }
 
         frameCount += 1
@@ -460,13 +514,6 @@ class DisplayClient {
             lastLatencyResetTime = nowSec
         }
 
-        if nowSec - lastLogTime > 5.0 {
-            lastLogTime = nowSec
-            let estimatedTransitMs = max(0, rawDelta - minLatencyMs)
-            print("Video stream running smoothly: frame #\(frameCount), transit jitter: ~\(estimatedTransitMs)ms")
-            fflush(stdout)
-        }
-
         let count = payload.count - 8
         let mem = malloc(count)!
         payload.copyBytes(to: mem.assumingMemoryBound(to: UInt8.self), from: (start + 8) ..< (start + 8 + count))
@@ -488,32 +535,6 @@ class DisplayClient {
             return
         }
 
-        // 60Hz-aligned PTS stepping engine:
-        // - For the first frame or after an idle gap: anchor PTS to hostNow + 20ms (floor).
-        // - For consecutive burst frames arriving faster than 16.6ms: step exactly one 60Hz VSYNC
-        //   slot (1/60s = 16.666ms) forward from the last PTS, scheduling them into future VSYNC slots.
-        // This eliminates duplicate/clustered PTS values that caused FigVideoQueue to drop ~78% of frames.
-        let hostClock = CMClockGetHostTimeClock()
-        let hostNow = CMClockGetTime(hostClock)
-        let floor = CMTimeAdd(hostNow, CMTime(value: 20, timescale: 1000)) // 20ms minimum lead
-
-        var pts: CMTime
-        let nextStep = lastPTS == .invalid ? floor : CMTimeAdd(lastPTS, frameDuration)
-        if lastPTS == .invalid || CMTimeCompare(nextStep, floor) < 0 {
-            // First frame or resumed after idle gap: anchor to floor
-            pts = floor
-        } else {
-            // Consecutive burst frame: step exactly one 60Hz VSYNC slot forward (never drop)
-            pts = nextStep
-        }
-        lastPTS = pts
-
-        var timingInfo = CMSampleTimingInfo(
-            duration: frameDuration,
-            presentationTimeStamp: pts,
-            decodeTimeStamp: .invalid
-        )
-
         var sb: CMSampleBuffer?
         var sampleSize = count
         let sbStatus = CMSampleBufferCreateReady(
@@ -521,26 +542,109 @@ class DisplayClient {
             dataBuffer: bb,
             formatDescription: fmt,
             sampleCount: 1,
-            sampleTimingEntryCount: 1,
-            sampleTimingArray: &timingInfo,
+            sampleTimingEntryCount: 0,
+            sampleTimingArray: nil,
             sampleSizeEntryCount: 1,
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sb
         )
-
         guard sbStatus == noErr, let sampleBuffer = sb else { return }
 
-        // NOTE: We deliberately DO NOT set kCMSampleAttachmentKey_DisplayImmediately!
-        // This ensures FigVideoQueue presents each frame smoothly at its 16.6ms VSYNC slot,
-        // eliminating the 75% frame eviction and mouse teleportation bug!
+        // Decode EVERY frame synchronously on decodeQueue so HEVC P-frame reference chain
+        // remains 100% intact, while decoded pixel buffers only retain the freshest frame!
+        let decodeStart = CFAbsoluteTimeGetCurrent()
+        var infoFlags = VTDecodeInfoFlags()
+        let decStatus = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sampleBuffer,
+            flags: [],
+            infoFlagsOut: &infoFlags
+        ) { [weak self] outStatus, _, imageBuffer, _, _ in
+            guard let self = self, outStatus == noErr, let pb = imageBuffer else {
+                if outStatus != noErr {
+                    os_log("Decode output error: %d", outStatus)
+                }
+                return
+            }
+            let decodeMs = (CFAbsoluteTimeGetCurrent() - decodeStart) * 1000.0
+            self.enqueueDecodedFrame(pb, decodeMs: decodeMs)
+        }
 
-        if self.layer.status == .failed {
-            print("Layer failed: \(String(describing: self.layer.error))")
-            fflush(stdout)
+        if decStatus != noErr {
+            os_log("VTDecompressionSessionDecodeFrame failed: %d, resetting session", decStatus)
+            setupDecompressionSession(for: fmt)
+        }
+
+        if nowSec - lastLogTime > 5.0 {
+            let elapsed = nowSec - lastLogTime
+            lastLogTime = nowSec
+            let estimatedTransitMs = max(0, rawDelta - minLatencyMs)
+
+            frameLock.lock()
+            let dec = decodedWindow
+            let disp = displayedWindow
+            let over = overwrittenWindow
+            let totDec = totalDecodeMs
+            let maxDec = maxDecodeMs
+            decodedWindow = 0
+            displayedWindow = 0
+            overwrittenWindow = 0
+            totalDecodeMs = 0
+            maxDecodeMs = 0
+            frameLock.unlock()
+
+            let meanDec = dec > 0 ? totDec / Double(dec) : 0.0
+            let dispFps = elapsed > 0 && elapsed < 100.0 ? Double(disp) / elapsed : 0.0
+            os_log("[Receiver Stats] fps=%.1f decoded=%lld displayed=%lld overwritten=%lld decodeMean=%.2fms decodeMax=%.2fms transitJitter=~%lldms",
+                   dispFps, dec, disp, over, meanDec, maxDec, estimatedTransitMs)
+        }
+    }
+
+    private func enqueueDecodedFrame(_ pb: CVPixelBuffer, decodeMs: Double) {
+        frameLock.lock()
+        decodedWindow += 1
+        totalDecodeMs += decodeMs
+        if decodeMs > maxDecodeMs {
+            maxDecodeMs = decodeMs
+        }
+        if pendingPixelBuffer != nil {
+            overwrittenWindow += 1
+        }
+        pendingPixelBuffer = pb
+        let shouldSchedule = !isSwapScheduled
+        if shouldSchedule {
+            isSwapScheduled = true
+        }
+        frameLock.unlock()
+
+        if shouldSchedule {
             DispatchQueue.main.async { [weak self] in
-                self?.layer.flush()
+                self?.commitLatestFrameToLayer()
             }
         }
-        self.layer.enqueue(sampleBuffer)
+    }
+
+    private func commitLatestFrameToLayer() {
+        frameLock.lock()
+        let pb = pendingPixelBuffer
+        pendingPixelBuffer = nil
+        isSwapScheduled = false
+        if pb != nil {
+            displayedWindow += 1
+        }
+        frameLock.unlock()
+
+        guard let pixelBuffer = pb,
+              let ioSurface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() else {
+            return
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        self.videoLayer.contents = ioSurface
+        CATransaction.commit()
+
+        // Keep pixelBuffer retained on main thread until the next frame replaces it
+        self.displayedPixelBuffer = pixelBuffer
     }
 }

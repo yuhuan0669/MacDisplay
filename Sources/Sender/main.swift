@@ -5,6 +5,7 @@ import VideoToolbox
 import CoreMedia
 import Network
 import AppKit
+import os.log
 import Shared
 import VirtualDisplayBridge
 
@@ -26,8 +27,13 @@ class SenderAppDelegate: NSObject, NSApplicationDelegate {
     var modeSegment: NSSegmentedControl!
     var toggleButton: NSButton!
     var isStreaming = true
+    private var activityToken: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical, .idleDisplaySleepDisabled],
+            reason: "MacDisplay real-time display capture and streaming"
+        )
         setupStatusItem()
         setupControlWindow()
         startServer()
@@ -483,26 +489,45 @@ func setupEncoder(width: Int, height: Int) {
     VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate,       value: bitrate as CFNumber)
     VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality,              value: 0.95 as CFNumber)
     VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate,    value: NSNumber(value: 60))
-    VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,  value: NSNumber(value: 60))
+    VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval,  value: NSNumber(value: 300))
     VTCompressionSessionPrepareToEncodeFrames(s)
     encoderSession = s
-    print("HEVC Hardware Encoder ready (\(width)x\(height), \(bitrate / 1_000_000) Mbps, ZeroDelay, 60 FPS, KeyInterval: 60 frames)")
+    print("HEVC Hardware Encoder ready (\(width)x\(height), \(bitrate / 1_000_000) Mbps, ZeroDelay, 60 FPS, KeyInterval: 300 frames)")
 }
 
 // MARK: - Per-Frame Encode
 private var debugFrameCount: Int = 0
+private var debugSkippedCount: Int = 0
 private var debugLastSec: Double = 0
 
 func encodeFrame(surface: IOSurface) {
     guard let session = encoderSession else { return }
 
+    // Backpressure & idle gating BEFORE encoding so HEVC reference chain stays intact:
+    // - If no client is connected (once format is cached), skip encoding.
+    // - If all connected clients already have >= 2 video frames in flight in TCP, drop this frame pre-encode
+    //   to eliminate kernel TCP / Wi-Fi bufferbloat.
+    clientsLock.lock()
+    let activeClients = clients
+    clientsLock.unlock()
+
+    if activeClients.isEmpty && lastFormatData != nil {
+        return
+    }
+    if !activeClients.isEmpty && activeClients.allSatisfy({ $0.pendingVideoSends >= 2 }) {
+        debugSkippedCount += 1
+        return
+    }
+
     debugFrameCount += 1
     let now = Date().timeIntervalSinceReferenceDate
     if now - debugLastSec >= 1.0 {
         let fps = Double(debugFrameCount) / (now - debugLastSec)
-        print("[Sender FPS] Capturing & encoding at \(String(format: "%.1f", fps)) FPS")
+        os_log("[Sender FPS] %.1f FPS (skipped backpressure: %d)", fps, debugSkippedCount)
+        print("[Sender FPS] Capturing & encoding at \(String(format: "%.1f", fps)) FPS (skipped backpressure: \(debugSkippedCount))")
         fflush(stdout)
         debugFrameCount = 0
+        debugSkippedCount = 0
         debugLastSec = now
     }
 
