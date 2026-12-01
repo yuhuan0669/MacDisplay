@@ -473,7 +473,11 @@ class DisplayClient {
                 self.cursorLock.unlock()
 
                 let udpHost: NWEndpoint.Host
-                if case let .hostPort(host, _) = conn.currentPath?.remoteEndpoint {
+                if case let .hostPort(host, _) = endpoint {
+                    udpHost = host
+                } else if case let .hostPort(host, _) = conn.currentPath?.remoteEndpoint,
+                          !String(describing: host).hasPrefix("127."),
+                          String(describing: host) != "::1" {
                     udpHost = host
                 } else {
                     udpHost = NWEndpoint.Host("10.140.2.206")

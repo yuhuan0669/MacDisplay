@@ -307,12 +307,6 @@ private var needKeyframe   = false
 private var lastFormatData: Data?
 private var hardwareCursorEnabled = true
 
-// MARK: - Entry Point
-let app = NSApplication.shared
-app.setActivationPolicy(.regular)
-app.delegate = appDelegate
-app.run()
-
 // MARK: - Bonjour Server
 func startServer() {
     guard let listener = try? NWListener(using: makeLowLatencyTCPParameters(), on: 7892) else {
@@ -938,3 +932,9 @@ func extractParameterSets(_ fmt: CMVideoFormatDescription) -> Data? {
     }
     return d
 }
+
+// MARK: - Entry Point
+let app = NSApplication.shared
+app.setActivationPolicy(.regular)
+app.delegate = appDelegate
+app.run()
