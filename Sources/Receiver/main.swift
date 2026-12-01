@@ -163,12 +163,17 @@ class VideoContainerView: NSView {
             height: cursorH
         )
 
+        let wasHidden = cursorLayer.isHidden
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         cursorLayer.contents = entry.cgImage
         cursorLayer.frame = frame
         cursorLayer.isHidden = false
         CATransaction.commit()
+        if wasHidden {
+            os_log("[CursorUI] shown frame=(%.1f,%.1f,%.1f,%.1f) bounds=(%.1f,%.1f)",
+                   frame.origin.x, frame.origin.y, frame.width, frame.height, b.width, b.height)
+        }
     }
 
     func setupFloatingControls() {
@@ -383,6 +388,8 @@ class DisplayClient {
     private var udpKeepaliveTimer: DispatchSourceTimer?
     private let cursorLock = NSLock()
     private var lastCursorSeq: UInt32 = 0
+    private var lastCursorRxLogTime: Double = 0
+    private var rxCursorCount: Int64 = 0
     private var pendingCursorMsg: CursorMessage?
     private var isCursorSwapScheduled = false
 
@@ -624,12 +631,24 @@ class DisplayClient {
             return
         }
         lastCursorSeq = msg.seq
+        rxCursorCount += 1
+        let nowSec = Date().timeIntervalSinceReferenceDate
+        let shouldLog = (nowSec - lastCursorRxLogTime > 1.0)
+        if shouldLog {
+            lastCursorRxLogTime = nowSec
+        }
+        let totalRx = rxCursorCount
         pendingCursorMsg = msg
         let shouldSchedule = !isCursorSwapScheduled
         if shouldSchedule {
             isCursorSwapScheduled = true
         }
         cursorLock.unlock()
+
+        if shouldLog {
+            os_log("[CursorRX] count=%lld seq=%u vis=%d pos=(%.3f,%.3f) cid=%u",
+                   totalRx, msg.seq, msg.visible ? 1 : 0, msg.x, msg.y, msg.cursorId)
+        }
 
         if shouldSchedule {
             DispatchQueue.main.async { [weak self] in

@@ -386,6 +386,7 @@ private var lastCursorVisible = false
 private var lastNormX: Float = -1
 private var lastNormY: Float = -1
 private var lastSentCursorId: UInt32 = 0
+private var lastCursorLogTime: Double = 0
 
 func startCursorServer() {
     guard let port = NWEndpoint.Port(rawValue: kCursorPort),
@@ -581,8 +582,17 @@ private func pollAndSendCursor(force: Bool) {
 
     // 2. Also send reliably over TCP on visibility/force changes so hide/show never drops
     if force || visibilityChanged {
+        os_log("[CursorTX] visibility=%d seq=%u pos=(%.3f,%.3f) cid=%u display=%u udpClients=%d tcpClients=%d",
+               inside ? 1 : 0, cursorSeq, normX, normY, cid, displayID, udpClients.count, tcpClients.count)
         for tc in tcpClients {
             tc.send(type: MSG_CURSOR, payload: payload)
+        }
+    } else {
+        let nowSec = Date().timeIntervalSinceReferenceDate
+        if nowSec - lastCursorLogTime > 1.0 {
+            lastCursorLogTime = nowSec
+            os_log("[CursorTX] move seq=%u pos=(%.3f,%.3f) cid=%u udpClients=%d",
+                   cursorSeq, normX, normY, cid, udpClients.count)
         }
     }
 }
