@@ -25,6 +25,7 @@ class SenderAppDelegate: NSObject, NSApplicationDelegate {
     var infoLabel: NSTextField!
     var clientLabel: NSTextField!
     var modeSegment: NSSegmentedControl!
+    var cursorCheckbox: NSButton!
     var toggleButton: NSButton!
     var isStreaming = true
     private var activityToken: NSObjectProtocol?
@@ -37,6 +38,8 @@ class SenderAppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         setupControlWindow()
         startServer()
+        startCursorServer()
+        startCursorTracking()
 
         if !CGPreflightScreenCaptureAccess() {
             print("Screen capture permission missing. Prompting user...")
@@ -74,6 +77,12 @@ class SenderAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(mirItem)
 
         menu.addItem(NSMenuItem.separator())
+        let curItem = NSMenuItem(title: "🖱️ 独立硬件光标 (超低延迟)", action: #selector(toggleHardwareCursor), keyEquivalent: "h")
+        curItem.tag = 203
+        curItem.state = hardwareCursorEnabled ? .on : .off
+        menu.addItem(curItem)
+
+        menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "显示控制面板…", action: #selector(showWindow), keyEquivalent: "o"))
         menu.addItem(NSMenuItem(title: "暂停 / 继续投屏", action: #selector(toggleStreaming), keyEquivalent: "p"))
         menu.addItem(NSMenuItem.separator())
@@ -89,8 +98,12 @@ class SenderAppDelegate: NSObject, NSApplicationDelegate {
         setMode(.mirror)
     }
 
+    @objc func toggleHardwareCursor() {
+        setHardwareCursor(!hardwareCursorEnabled)
+    }
+
     func setupControlWindow() {
-        let frame = NSRect(x: 200, y: 300, width: 380, height: 260)
+        let frame = NSRect(x: 200, y: 300, width: 390, height: 292)
         controlWindow = NSWindow(
             contentRect: frame,
             styleMask: [.titled, .closable, .miniaturizable],
@@ -105,48 +118,57 @@ class SenderAppDelegate: NSObject, NSApplicationDelegate {
         cv.autoresizingMask = [.width, .height]
 
         // Status badge
-        statusLabel = NSTextField(labelWithString: "● 正在投屏 (HEVC 黄金平衡 / 20Mbps)")
+        statusLabel = NSTextField(labelWithString: "● 正在投屏 (HEVC 视网膜清晰 / 26Mbps)")
         statusLabel.textColor = .systemGreen
         statusLabel.font = .systemFont(ofSize: 15, weight: .bold)
-        statusLabel.frame = NSRect(x: 20, y: 215, width: 340, height: 24)
+        statusLabel.frame = NSRect(x: 20, y: 247, width: 350, height: 24)
         cv.addSubview(statusLabel)
 
         // Mode switch
         let modeTitle = NSTextField(labelWithString: "显示模式:")
         modeTitle.font = .systemFont(ofSize: 13, weight: .medium)
-        modeTitle.frame = NSRect(x: 20, y: 178, width: 70, height: 22)
+        modeTitle.frame = NSRect(x: 20, y: 210, width: 70, height: 22)
         cv.addSubview(modeTitle)
 
         modeSegment = NSSegmentedControl(labels: ["🖥️ 扩展屏 (独立副屏)", "🪞 镜像 (克隆屏)"],
                                          trackingMode: .selectOne,
                                          target: self,
                                          action: #selector(modeSegmentChanged(_:)))
-        modeSegment.frame = NSRect(x: 95, y: 174, width: 265, height: 28)
+        modeSegment.frame = NSRect(x: 95, y: 206, width: 275, height: 28)
         modeSegment.selectedSegment = (currentDisplayMode == .extended) ? 0 : 1
         cv.addSubview(modeSegment)
 
         // Details
-        infoLabel = NSTextField(labelWithString: "分辨率: 2560×1440 (16:9 无黑边)\n编解码: HEVC (H.265 硬件加速 20Mbps)")
+        infoLabel = NSTextField(labelWithString: "分辨率: 2560×1440 (16:9 无黑边)\n编解码: HEVC (H.265 硬件加速 26Mbps)")
         infoLabel.textColor = .secondaryLabelColor
         infoLabel.font = .systemFont(ofSize: 12)
-        infoLabel.frame = NSRect(x: 20, y: 115, width: 340, height: 42)
+        infoLabel.frame = NSRect(x: 20, y: 150, width: 350, height: 42)
         cv.addSubview(infoLabel)
+
+        // Hardware cursor toggle
+        cursorCheckbox = NSButton(checkboxWithTitle: "独立硬件光标（超低延迟指针 / 拖窗口略超前）",
+                                  target: self,
+                                  action: #selector(toggleHardwareCursor))
+        cursorCheckbox.state = hardwareCursorEnabled ? .on : .off
+        cursorCheckbox.font = .systemFont(ofSize: 12)
+        cursorCheckbox.frame = NSRect(x: 20, y: 116, width: 350, height: 22)
+        cv.addSubview(cursorCheckbox)
 
         clientLabel = NSTextField(labelWithString: "接收设备: 等待连接…")
         clientLabel.textColor = .labelColor
         clientLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        clientLabel.frame = NSRect(x: 20, y: 75, width: 340, height: 22)
+        clientLabel.frame = NSRect(x: 20, y: 80, width: 350, height: 22)
         cv.addSubview(clientLabel)
 
         // Action Buttons
         toggleButton = NSButton(title: "暂停投屏", target: self, action: #selector(toggleStreaming))
         toggleButton.bezelStyle = .rounded
-        toggleButton.frame = NSRect(x: 18, y: 20, width: 160, height: 36)
+        toggleButton.frame = NSRect(x: 20, y: 20, width: 165, height: 36)
         cv.addSubview(toggleButton)
 
         let quitBtn = NSButton(title: "退出投屏", target: self, action: #selector(quitApp))
         quitBtn.bezelStyle = .rounded
-        quitBtn.frame = NSRect(x: 202, y: 20, width: 160, height: 36)
+        quitBtn.frame = NSRect(x: 205, y: 20, width: 165, height: 36)
         cv.addSubview(quitBtn)
 
         controlWindow.contentView = cv
@@ -199,8 +221,12 @@ class SenderAppDelegate: NSObject, NSApplicationDelegate {
         if isStreaming {
             startCapture()
             needKeyframe = true
+            cursorQueue.async {
+                pollAndSendCursor(force: true)
+            }
         } else {
             stopCapture()
+            sendHideCursor()
         }
         updateUI()
     }
@@ -257,6 +283,10 @@ class SenderAppDelegate: NSObject, NSApplicationDelegate {
             if let mirItem = self.statusItem.menu?.item(withTag: 202) {
                 mirItem.state = (currentDisplayMode == .mirror) ? .on : .off
             }
+            if let curItem = self.statusItem.menu?.item(withTag: 203) {
+                curItem.state = hardwareCursorEnabled ? .on : .off
+            }
+            self.cursorCheckbox?.state = hardwareCursorEnabled ? .on : .off
         }
     }
 }
@@ -265,13 +295,17 @@ class SenderAppDelegate: NSObject, NSApplicationDelegate {
 private var appDelegate = SenderAppDelegate()
 private var clients: [FramedConnection] = []
 private let clientsLock = NSLock()
+private var udpCursorClients: [NWConnection] = []
+private let udpClientsLock = NSLock()
 private var encoderSession: VTCompressionSession?
 private var frameIndex: Int64 = 0
 private var displayStream: CGDisplayStream?
+private var activeTargetDisplayID: CGDirectDisplayID = CGMainDisplayID()
 private var capturedWidth  = 0
 private var capturedHeight = 0
 private var needKeyframe   = false
 private var lastFormatData: Data?
+private var hardwareCursorEnabled = true
 
 // MARK: - Entry Point
 let app = NSApplication.shared
@@ -304,7 +338,18 @@ func startServer() {
                 if let f = fmt {
                     fc.send(type: MSG_FORMAT, payload: f)
                 }
+
+                // Replay cached cursor shapes to newly connected client
+                cursorCacheLock.lock()
+                let cachedCursors = Array(cursorCache.values)
+                cursorCacheLock.unlock()
+                for cImg in cachedCursors {
+                    fc.send(type: MSG_CURSOR_IMAGE, payload: cImg.data)
+                }
                 needKeyframe = true
+                cursorQueue.async {
+                    pollAndSendCursor(force: true)
+                }
             case .cancelled, .failed:
                 clientsLock.lock()
                 clients.removeAll { $0 === fc }
@@ -329,6 +374,277 @@ func startServer() {
         }
     }
     listener.start(queue: .global())
+}
+
+// MARK: - Low-Latency Hardware Cursor Channel (UDP 7893 + Shape Cache)
+private var udpCursorListener: NWListener?
+private let cursorQueue = DispatchQueue(label: "com.macdisplay.cursor", qos: .userInteractive)
+private var cursorTimer: DispatchSourceTimer?
+private var cursorShapeTimer: DispatchSourceTimer?
+private var mouseMonitor: Any?
+
+private let cursorCacheLock = NSLock()
+private var cursorCache: [UInt32: CursorImageMessage] = [:]
+private var currentCursorId: UInt32 = 0
+
+private var cursorSeq: UInt32 = 0
+private var lastCursorVisible = false
+private var lastNormX: Float = -1
+private var lastNormY: Float = -1
+private var lastSentCursorId: UInt32 = 0
+
+func startCursorServer() {
+    guard let port = NWEndpoint.Port(rawValue: kCursorPort),
+          let listener = try? NWListener(using: makeLowLatencyUDPParameters(), on: port) else {
+        os_log("Failed to create UDP cursor listener on port %u", kCursorPort)
+        return
+    }
+    listener.newConnectionHandler = { udpConn in
+        udpConn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                udpClientsLock.lock()
+                if !udpCursorClients.contains(where: { $0 === udpConn }) {
+                    udpCursorClients.append(udpConn)
+                }
+                udpClientsLock.unlock()
+                os_log("UDP cursor client registered: %{public}@", String(describing: udpConn.endpoint))
+                cursorQueue.async {
+                    pollAndSendCursor(force: true)
+                }
+                receiveUDPKeepalive(on: udpConn)
+            case .failed, .cancelled:
+                udpClientsLock.lock()
+                udpCursorClients.removeAll { $0 === udpConn }
+                udpClientsLock.unlock()
+            default: break
+            }
+        }
+        udpConn.start(queue: cursorQueue)
+    }
+    listener.stateUpdateHandler = { state in
+        if case .ready = state {
+            os_log("UDP cursor listener ready on port %u", kCursorPort)
+        }
+    }
+    listener.start(queue: cursorQueue)
+    udpCursorListener = listener
+}
+
+private func receiveUDPKeepalive(on udpConn: NWConnection) {
+    udpConn.receiveMessage { _, _, _, error in
+        if error == nil {
+            receiveUDPKeepalive(on: udpConn)
+        } else {
+            udpClientsLock.lock()
+            udpCursorClients.removeAll { $0 === udpConn }
+            udpClientsLock.unlock()
+        }
+    }
+}
+
+func startCursorTracking() {
+    // 1. Poll cursor shape at 20Hz on main thread (NSCursor.currentSystem requires main thread)
+    refreshCurrentCursorShape()
+    let sTimer = DispatchSource.makeTimerSource(queue: .main)
+    sTimer.schedule(deadline: .now() + 0.05, repeating: 0.05, leeway: .milliseconds(10))
+    sTimer.setEventHandler {
+        if hardwareCursorEnabled && appDelegate.isStreaming {
+            refreshCurrentCursorShape()
+        }
+    }
+    sTimer.resume()
+    cursorShapeTimer = sTimer
+
+    // 2. Instant notification on local/global mouse moves without requiring extra TCC prompt
+    mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]) { _ in
+        cursorQueue.async {
+            pollAndSendCursor(force: false)
+        }
+    }
+
+    // 3. 125Hz (8ms) deterministic high-priority cursor sampler (works even in secure/fullscreen apps)
+    let pTimer = DispatchSource.makeTimerSource(queue: cursorQueue)
+    pTimer.schedule(deadline: .now(), repeating: .milliseconds(8), leeway: .milliseconds(1))
+    pTimer.setEventHandler {
+        pollAndSendCursor(force: false)
+    }
+    pTimer.resume()
+    cursorTimer = pTimer
+}
+
+private func fnv1a32(_ bytes: UnsafeBufferPointer<UInt8>, seed: UInt32 = 2166136261) -> UInt32 {
+    var h = seed
+    for b in bytes {
+        h ^= UInt32(b)
+        h = h &* 16777619
+    }
+    return h
+}
+
+private func refreshCurrentCursorShape() {
+    let cursor = NSCursor.currentSystem ?? NSCursor.arrow
+    let image = cursor.image
+    let size = image.size
+    let hotSpot = cursor.hotSpot
+
+    guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+          let cfData = cg.dataProvider?.data else { return }
+
+    let byteLen = CFDataGetLength(cfData)
+    guard byteLen > 0, let ptr = CFDataGetBytePtr(cfData) else { return }
+
+    var hash: UInt32 = 2166136261
+    var meta: (Float, Float, Float, Float) = (Float(size.width), Float(size.height), Float(hotSpot.x), Float(hotSpot.y))
+    withUnsafeBytes(of: &meta) { raw in
+        let buf = raw.bindMemory(to: UInt8.self)
+        hash = fnv1a32(buf, seed: hash)
+    }
+    // Sample pixels with stride=1 for small cursor icons (usually 32x32..64x80)
+    hash = fnv1a32(UnsafeBufferPointer(start: ptr, count: byteLen), seed: hash)
+    if hash == 0 { hash = 1 }
+
+    cursorCacheLock.lock()
+    let isNew = (cursorCache[hash] == nil)
+    currentCursorId = hash
+    cursorCacheLock.unlock()
+
+    if isNew {
+        let rep = NSBitmapImageRep(cgImage: cg)
+        if let png = rep.representation(using: .png, properties: [:]) {
+            let msg = CursorImageMessage(
+                cursorId: hash,
+                width: Float(size.width),
+                height: Float(size.height),
+                hotSpotX: Float(hotSpot.x),
+                hotSpotY: Float(hotSpot.y),
+                pngData: png
+            )
+            cursorCacheLock.lock()
+            if cursorCache.count > 64 {
+                cursorCache.removeAll()
+            }
+            cursorCache[hash] = msg
+            cursorCacheLock.unlock()
+
+            let payload = msg.data
+            clientsLock.lock()
+            let snapshot = clients
+            clientsLock.unlock()
+            snapshot.forEach { $0.send(type: MSG_CURSOR_IMAGE, payload: payload) }
+        }
+    }
+}
+
+private func pollAndSendCursor(force: Bool) {
+    guard hardwareCursorEnabled && appDelegate.isStreaming else { return }
+
+    clientsLock.lock()
+    let tcpClients = clients
+    clientsLock.unlock()
+    udpClientsLock.lock()
+    let udpClients = udpCursorClients
+    udpClientsLock.unlock()
+
+    if tcpClients.isEmpty && udpClients.isEmpty { return }
+    guard let loc = CGEvent(source: nil)?.location else { return }
+
+    let displayID = activeTargetDisplayID
+    let bounds = CGDisplayBounds(displayID)
+    let inside = bounds.width > 0 && bounds.height > 0 && bounds.contains(loc)
+
+    let normX: Float = inside ? min(1.0, max(0.0, Float((loc.x - bounds.origin.x) / bounds.width))) : 0.0
+    let normY: Float = inside ? min(1.0, max(0.0, Float((loc.y - bounds.origin.y) / bounds.height))) : 0.0
+
+    cursorCacheLock.lock()
+    let cid = currentCursorId
+    cursorCacheLock.unlock()
+
+    let visibilityChanged = (inside != lastCursorVisible)
+    let posChanged = inside && (abs(normX - lastNormX) > 0.0001 || abs(normY - lastNormY) > 0.0001)
+    let shapeChanged = inside && (cid != lastSentCursorId)
+
+    guard force || visibilityChanged || posChanged || shapeChanged else { return }
+
+    lastCursorVisible = inside
+    lastNormX = normX
+    lastNormY = normY
+    lastSentCursorId = cid
+
+    cursorSeq &+= 1
+    if cursorSeq == 0 { cursorSeq = 1 }
+
+    let msg = CursorMessage(seq: cursorSeq, visible: inside, x: normX, y: normY, cursorId: cid)
+    let payload = msg.data
+
+    // 1. Always push fast 18-byte datagram over dedicated UDP channel (0 Head-of-Line blocking)
+    var datagram = Data(capacity: 1 + payload.count)
+    datagram.append(MSG_CURSOR)
+    datagram.append(payload)
+    for uc in udpClients {
+        uc.send(content: datagram, completion: .contentProcessed { _ in })
+    }
+
+    // 2. Also send reliably over TCP on visibility/force changes so hide/show never drops
+    if force || visibilityChanged {
+        for tc in tcpClients {
+            tc.send(type: MSG_CURSOR, payload: payload)
+        }
+    }
+}
+
+func sendHideCursor() {
+    cursorQueue.async {
+        lastCursorVisible = false
+        cursorSeq &+= 1
+        if cursorSeq == 0 { cursorSeq = 1 }
+        let hideMsg = CursorMessage(seq: cursorSeq, visible: false, x: 0, y: 0, cursorId: 0)
+        let payload = hideMsg.data
+        var datagram = Data(capacity: 1 + payload.count)
+        datagram.append(MSG_CURSOR)
+        datagram.append(payload)
+
+        udpClientsLock.lock()
+        let ucs = udpCursorClients
+        udpClientsLock.unlock()
+        ucs.forEach { $0.send(content: datagram, completion: .contentProcessed { _ in }) }
+
+        clientsLock.lock()
+        let tcs = clients
+        clientsLock.unlock()
+        tcs.forEach { $0.send(type: MSG_CURSOR, payload: payload) }
+    }
+}
+
+func setHardwareCursor(_ enabled: Bool) {
+    guard hardwareCursorEnabled != enabled else { return }
+    hardwareCursorEnabled = enabled
+    os_log("Hardware cursor toggled: %{public}@", enabled ? "ON" : "OFF")
+
+    if !enabled {
+        sendHideCursor()
+    } else {
+        refreshCurrentCursorShape()
+        cursorCacheLock.lock()
+        let cachedCursors = Array(cursorCache.values)
+        cursorCacheLock.unlock()
+        clientsLock.lock()
+        let tcs = clients
+        clientsLock.unlock()
+        for cImg in cachedCursors {
+            tcs.forEach { $0.send(type: MSG_CURSOR_IMAGE, payload: cImg.data) }
+        }
+        cursorQueue.async {
+            pollAndSendCursor(force: true)
+        }
+    }
+
+    if appDelegate.isStreaming {
+        stopCapture()
+        startCapture()
+        needKeyframe = true
+    }
+    appDelegate.updateUI()
 }
 
 func setMode(_ mode: DisplayMode) {
@@ -399,6 +715,7 @@ func startCapture() {
     if capturedHeight <= 0 { capturedHeight = 1440 }
     capturedWidth  -= (capturedWidth % 2)
     capturedHeight -= (capturedHeight % 2)
+    activeTargetDisplayID = targetDisplayID
     print("Capturing Display \(targetDisplayID): \(capturedWidth)×\(capturedHeight) (Mode: \(currentDisplayMode.rawValue))")
 
     if let session = encoderSession {
@@ -417,7 +734,7 @@ func startCapture() {
 
     let props: [AnyHashable: Any] = [
         "kCGDisplayStreamMinimumFrameTime": NSNumber(value: 0.0), // 0.0: pass every frame instantly without artificial timing suppression
-        "kCGDisplayStreamShowCursor": kCFBooleanTrue as Any,
+        "kCGDisplayStreamShowCursor": (hardwareCursorEnabled ? kCFBooleanFalse : kCFBooleanTrue) as Any,
         "kCGDisplayStreamQueueDepth": NSNumber(value: 1) // Critical: 1 frame queue depth eliminates 33-50ms buffering!
     ]
     displayStream = CGDisplayStream(
@@ -439,7 +756,7 @@ func startCapture() {
         print("CGDisplayStream start failed for display \(targetDisplayID)")
         return
     }
-    print("Capture started on Display \(targetDisplayID) (60 FPS, QueueDepth=1, Embedded Cursor)")
+    print("Capture started on Display \(targetDisplayID) (60 FPS, QueueDepth=1, Cursor: \(hardwareCursorEnabled ? "Hardware UDP" : "Embedded"))")
 }
 
 func stopCapture() {

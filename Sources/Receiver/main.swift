@@ -17,12 +17,29 @@ app.delegate = delegate
 app.run()
 
 // MARK: - Interactive Video View
+struct CachedCursorImage {
+    let cgImage: CGImage
+    let logicalSize: CGSize
+    let hotSpot: CGPoint
+}
+
 class VideoContainerView: NSView {
     let videoLayer = CALayer()
+    let cursorLayer = CALayer()
     var floatingBar: NSView!
     var floatingScaleBtn: NSButton!
     var floatingCloseBtn: NSButton!
     var isStretched = false
+
+    private var videoWidth: CGFloat = 2560
+    private var videoHeight: CGFloat = 1440
+    private var cursorCache: [UInt32: CachedCursorImage] = [:]
+    private var lastCursorMsg: CursorMessage?
+    private let fallbackCursor: CachedCursorImage? = {
+        let img = NSCursor.arrow.image
+        guard let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        return CachedCursorImage(cgImage: cg, logicalSize: img.size, hotSpot: NSCursor.arrow.hotSpot)
+    }()
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -34,12 +51,125 @@ class VideoContainerView: NSView {
         videoLayer.backgroundColor = NSColor.black.cgColor
         videoLayer.isOpaque = true
 
+        cursorLayer.isHidden = true
+        cursorLayer.anchorPoint = CGPoint(x: 0, y: 0)
+        cursorLayer.contentsGravity = .resize
+        cursorLayer.zPosition = 100
+        videoLayer.addSublayer(cursorLayer)
+
         layer?.addSublayer(videoLayer)
 
         setupFloatingControls()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        videoLayer.frame = bounds
+        CATransaction.commit()
+        layoutCursorLayer()
+    }
+
+    func updateVideoDimensions(width: Int, height: Int) {
+        guard width > 0 && height > 0 else { return }
+        if Int(videoWidth) != width || Int(videoHeight) != height {
+            videoWidth = CGFloat(width)
+            videoHeight = CGFloat(height)
+            layoutCursorLayer()
+        }
+    }
+
+    func storeCursorImage(_ msg: CursorImageMessage) {
+        guard let nsImg = NSImage(data: msg.pngData),
+              let cg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        let entry = CachedCursorImage(
+            cgImage: cg,
+            logicalSize: CGSize(width: CGFloat(msg.width), height: CGFloat(msg.height)),
+            hotSpot: CGPoint(x: CGFloat(msg.hotSpotX), y: CGFloat(msg.hotSpotY))
+        )
+        if cursorCache.count > 64 {
+            cursorCache.removeAll()
+        }
+        cursorCache[msg.cursorId] = entry
+        if lastCursorMsg?.cursorId == msg.cursorId {
+            layoutCursorLayer()
+        }
+    }
+
+    func applyCursor(_ msg: CursorMessage) {
+        lastCursorMsg = msg
+        layoutCursorLayer()
+    }
+
+    func hideCursor() {
+        lastCursorMsg = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursorLayer.isHidden = true
+        CATransaction.commit()
+    }
+
+    private func layoutCursorLayer() {
+        guard let msg = lastCursorMsg, msg.visible else {
+            if !cursorLayer.isHidden {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                cursorLayer.isHidden = true
+                CATransaction.commit()
+            }
+            return
+        }
+
+        let b = videoLayer.bounds
+        guard b.width > 0, b.height > 0, videoWidth > 0, videoHeight > 0 else { return }
+
+        let originX: CGFloat
+        let originY: CGFloat
+        let renderW: CGFloat
+        let renderH: CGFloat
+
+        if isStretched {
+            originX = 0
+            originY = 0
+            renderW = b.width
+            renderH = b.height
+        } else {
+            let scale = min(b.width / videoWidth, b.height / videoHeight)
+            renderW = videoWidth * scale
+            renderH = videoHeight * scale
+            originX = (b.width - renderW) / 2.0
+            originY = (b.height - renderH) / 2.0
+        }
+
+        guard let entry = cursorCache[msg.cursorId] ?? fallbackCursor else { return }
+
+        let scaleX = renderW / videoWidth
+        let scaleY = renderH / videoHeight
+        let cursorW = entry.logicalSize.width * scaleX
+        let cursorH = entry.logicalSize.height * scaleY
+        let hsX = entry.hotSpot.x * scaleX
+        let hsY = entry.hotSpot.y * scaleY
+
+        let tipX = originX + CGFloat(msg.x) * renderW
+        let tipY = originY + (1.0 - CGFloat(msg.y)) * renderH
+
+        let frame = CGRect(
+            x: tipX - hsX,
+            y: tipY - (cursorH - hsY),
+            width: cursorW,
+            height: cursorH
+        )
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursorLayer.contents = entry.cgImage
+        cursorLayer.frame = frame
+        cursorLayer.isHidden = false
+        CATransaction.commit()
+    }
 
     func setupFloatingControls() {
         floatingBar = NSView(frame: NSRect(x: bounds.width - 180, y: bounds.height - 50, width: 165, height: 38))
@@ -77,6 +207,7 @@ class VideoContainerView: NSView {
             videoLayer.contentsGravity = .resizeAspect
             floatingScaleBtn.title = "填满屏幕"
         }
+        layoutCursorLayer()
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -94,12 +225,14 @@ class VideoContainerView: NSView {
         isStretched = false
         videoLayer.contentsGravity = .resizeAspect
         floatingScaleBtn.title = "填满屏幕"
+        layoutCursorLayer()
     }
 
     @objc func setStretch() {
         isStretched = true
         videoLayer.contentsGravity = .resize
         floatingScaleBtn.title = "等比居中"
+        layoutCursorLayer()
     }
 
     @objc func toggleFullScreen() {
@@ -162,7 +295,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         )
         setupMainMenu()
         setupWindow()
-        client = DisplayClient(layer: videoView.videoLayer)
+        client = DisplayClient(videoView: videoView)
         client.start()
     }
 
@@ -235,6 +368,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 // MARK: - Network Client & Zero-Bloat Hardware Decoder
 class DisplayClient {
+    private let videoView: VideoContainerView
     private let videoLayer: CALayer
     private var browser: NWBrowser?
     private var framed: FramedConnection?
@@ -242,6 +376,15 @@ class DisplayClient {
     private var lastFormatPayload: Data?
     private var decompressionSession: VTDecompressionSession?
     private let decodeQueue = DispatchQueue(label: "com.macdisplay.decode", qos: .userInteractive)
+
+    // Dedicated UDP cursor channel
+    private let cursorQueue = DispatchQueue(label: "com.macdisplay.rxcursor", qos: .userInteractive)
+    private var udpCursorConn: NWConnection?
+    private var udpKeepaliveTimer: DispatchSourceTimer?
+    private let cursorLock = NSLock()
+    private var lastCursorSeq: UInt32 = 0
+    private var pendingCursorMsg: CursorMessage?
+    private var isCursorSwapScheduled = false
 
     // Latest-frame slot (keeps at most 1 decoded frame pending for VSYNC presentation)
     private let frameLock = NSLock()
@@ -261,8 +404,9 @@ class DisplayClient {
     private var lastLogTime: Double = 0
     private var isConnected = false
 
-    init(layer: CALayer) {
-        self.videoLayer = layer
+    init(videoView: VideoContainerView) {
+        self.videoView = videoView
+        self.videoLayer = videoView.videoLayer
     }
 
     func start() {
@@ -316,8 +460,7 @@ class DisplayClient {
             case .ready:
                 timeoutWork.cancel()
                 self.isConnected = true
-                print("Successfully connected to \(endpoint)!")
-                fflush(stdout)
+                os_log("Successfully connected to %{public}@", String(describing: endpoint))
                 DispatchQueue.main.async {
                     if let win = NSApplication.shared.windows.first,
                        let view = win.contentView,
@@ -325,6 +468,18 @@ class DisplayClient {
                         label.removeFromSuperview()
                     }
                 }
+                self.cursorLock.lock()
+                self.lastCursorSeq = 0
+                self.cursorLock.unlock()
+
+                let udpHost: NWEndpoint.Host
+                if case let .hostPort(host, _) = conn.currentPath?.remoteEndpoint {
+                    udpHost = host
+                } else {
+                    udpHost = NWEndpoint.Host("10.140.2.206")
+                }
+                self.startCursorUDP(host: udpHost)
+
                 fc.startReceiving(handler: { [weak self] type, payload in
                     self?.handle(type: type, payload: payload)
                 })
@@ -352,6 +507,22 @@ class DisplayClient {
     private func cleanupAndRestart() {
         isConnected = false
         framed = nil
+
+        udpKeepaliveTimer?.cancel()
+        udpKeepaliveTimer = nil
+        udpCursorConn?.cancel()
+        udpCursorConn = nil
+
+        cursorLock.lock()
+        lastCursorSeq = 0
+        pendingCursorMsg = nil
+        isCursorSwapScheduled = false
+        cursorLock.unlock()
+
+        DispatchQueue.main.async { [weak self] in
+            self?.videoView.hideCursor()
+        }
+
         frameLock.lock()
         pendingPixelBuffer = nil
         isSwapScheduled = false
@@ -371,11 +542,62 @@ class DisplayClient {
         }
     }
 
+    private func startCursorUDP(host: NWEndpoint.Host) {
+        udpKeepaliveTimer?.cancel()
+        udpCursorConn?.cancel()
+
+        guard let port = NWEndpoint.Port(rawValue: kCursorPort) else { return }
+        let conn = NWConnection(host: host, port: port, using: makeLowLatencyUDPParameters())
+        udpCursorConn = conn
+
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self = self, let conn = conn else { return }
+            if case .ready = state {
+                os_log("UDP cursor channel ready -> %{public}@:%u", String(describing: host), kCursorPort)
+                let ping = Data([MSG_PING])
+                conn.send(content: ping, completion: .contentProcessed { _ in })
+                self.receiveCursorUDP(on: conn)
+
+                let timer = DispatchSource.makeTimerSource(queue: self.cursorQueue)
+                timer.schedule(deadline: .now() + 4.0, repeating: 4.0, leeway: .milliseconds(500))
+                timer.setEventHandler { [weak conn] in
+                    conn?.send(content: Data([MSG_PING]), completion: .contentProcessed { _ in })
+                }
+                timer.resume()
+                self.udpKeepaliveTimer = timer
+            }
+        }
+        conn.start(queue: cursorQueue)
+    }
+
+    private func receiveCursorUDP(on conn: NWConnection) {
+        conn.receiveMessage { [weak self, weak conn] data, _, _, error in
+            guard let self = self, let conn = conn else { return }
+            if let d = data, d.count > 1, d[d.startIndex] == MSG_CURSOR {
+                let payload = d.subdata(in: (d.startIndex + 1) ..< d.endIndex)
+                self.handleCursor(payload)
+            }
+            if error == nil {
+                self.receiveCursorUDP(on: conn)
+            }
+        }
+    }
+
     private func handle(type: UInt8, payload: Data) {
         switch type {
         case MSG_CONFIG:
             guard let cfg = DisplayConfig(data: payload) else { return }
             os_log("Config: %u×%u @%ufps", cfg.width, cfg.height, cfg.fps)
+            DispatchQueue.main.async { [weak self] in
+                self?.videoView.updateVideoDimensions(width: Int(cfg.width), height: Int(cfg.height))
+            }
+        case MSG_CURSOR:
+            handleCursor(payload)
+        case MSG_CURSOR_IMAGE:
+            guard let cImg = CursorImageMessage(data: payload) else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.videoView.storeCursorImage(cImg)
+            }
         case MSG_FORMAT:
             decodeQueue.async { [weak self] in
                 self?.handleFormat(payload)
@@ -386,6 +608,37 @@ class DisplayClient {
             }
         default:
             break
+        }
+    }
+
+    private func handleCursor(_ payload: Data) {
+        guard let msg = CursorMessage(data: payload) else { return }
+        cursorLock.lock()
+        let accept = (lastCursorSeq == 0) || (msg.seq > lastCursorSeq) || (lastCursorSeq &- msg.seq > 1_000_000)
+        if !accept {
+            cursorLock.unlock()
+            return
+        }
+        lastCursorSeq = msg.seq
+        pendingCursorMsg = msg
+        let shouldSchedule = !isCursorSwapScheduled
+        if shouldSchedule {
+            isCursorSwapScheduled = true
+        }
+        cursorLock.unlock()
+
+        if shouldSchedule {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.cursorLock.lock()
+                let latest = self.pendingCursorMsg
+                self.pendingCursorMsg = nil
+                self.isCursorSwapScheduled = false
+                self.cursorLock.unlock()
+                if let m = latest {
+                    self.videoView.applyCursor(m)
+                }
+            }
         }
     }
 
