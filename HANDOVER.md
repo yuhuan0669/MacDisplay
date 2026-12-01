@@ -1,7 +1,7 @@
 # MacDisplay 项目交接文档
 
 **最后更新**：2026-11-30  
-**GitHub 仓库**：`git@github.com:yuhuan0669/MacDisplay.git`（当前已部署 `P0 + P1` 零积压低延迟直出引擎）  
+**GitHub 仓库**：`git@github.com:yuhuan0669/MacDisplay.git`（已部署 `P0 + P1 + P2`：零积压视频直出 + TCP 背压 + 独立 UDP 硬件光标通道）  
 **本地工程目录**：`/Users/ben/MacDisplay`  
 **Google Drive 同步目录**：`/Users/ben/aiws/gcloud/antigravity/daily/MacDisplay/`
 
@@ -49,8 +49,9 @@ MacDisplay/
 - `MSG_CONFIG (0x01)`：`width(UInt32) + height(UInt32) + fps(UInt32)`（12 字节）
 - `MSG_VIDEO (0x02)`：`sentTimeMs(UInt64 LE 毫秒时间戳) + AVCC/HVCC 格式 HEVC 帧数据`
 - `MSG_FORMAT (0x03)`：`count(UInt8) + [len(UInt16 LE) + paramSetBytes]...`（HEVC VPS/SPS/PPS 参数集，在连接就绪及每个关键帧时广播）
-- `MSG_CURSOR (0x04)` & `CursorMessage`：**协议已预留，当前未启用**（目前光标通过 `kCGDisplayStreamShowCursor` 直接嵌入视频帧）。
-- `MSG_PING (0xFF)`：预留心跳类型。
+- `MSG_CURSOR (0x04)`：`seq(UInt32) + visible(UInt8) + x(Float32) + y(Float32) + cursorId(UInt32)`（17 字节），通过独立 **UDP `7893`** 端口 125Hz+ 高频推送（避免视频帧队头阻塞），显示/隐藏状态切换同步经 TCP 兜底。
+- `MSG_CURSOR_IMAGE (0x05)`：`cursorId(UInt32) + logicalSize(2×Float32) + hotSpot(2×Float32) + PNG`，仅当光标形状首次出现时通过 TCP 推送一次并缓存在两端。
+- `MSG_PING (0xFF)`：Receiver UDP 端口注册与保活心跳（每 4 秒一次）。
 
 ---
 
@@ -63,31 +64,28 @@ MacDisplay/
 | `2875774` / `77b919f` | 掉帧级联或突发全丢 | `nextPTS` 回退及 `maxLead=3` 直接 `return` 丢包破坏 P 帧链 | 取消暴力 `return` 丢包；由 `Receiver` 对接 `HostTimeClock` `controlTimebase` |
 | `cfa829b` | Receiver 重连黑屏/收不到流 | 新连接建立时未收到 VPS/SPS/PPS | `NWConnection` 进入 `.ready` 及每个关键帧时主动重发 `MSG_FORMAT` |
 | `f399791` | 71%~78% 丢帧、单帧滞留 416ms | `hostClock + 20ms` 导致 burst 帧 PTS 碰撞 | 改为 60Hz 对齐 PTS 步进，解决了丢帧但引入了队列棘轮积压 |
-| **`d0ac810`（当前）** | **鼠标有明显拖尾延迟（`FigVideoQueue` 积压 4~26 帧 / 66~542ms）** | `AVSampleBufferDisplayLayer` 未来 PTS 步进遇到 Wi-Fi 突发只进不退；Sender 无背压且每秒发大 I 帧 | **P0+P1 重构**：Receiver 改用 `VTDecompressionSession` 硬解 (`32BGRA IOSurface`) + `CALayer` 零积压直出（只保留最新帧）；Sender 接入 `pendingVideoSends >= 2` 预编码背压、`MaxKeyFrameInterval=300` 及 `.latencyCritical` 活动锁 |
+| **`d0ac810`** | 鼠标有明显拖尾延迟（`FigVideoQueue` 积压 4~26 帧 / 66~542ms） | `AVSampleBufferDisplayLayer` 未来 PTS 步进遇到 Wi-Fi 突发只进不退；Sender 无背压且每秒发大 I 帧 | **P0+P1 重构**：Receiver 改用 `VTDecompressionSession` 硬解 (`32BGRA IOSurface`) + `CALayer` 零积压直出；Sender 接入 `pendingVideoSends >= 2` 预编码背压与 `MaxKeyFrameInterval=300` |
+| **`ebca0f0`（当前）** | 视频内嵌光标仍有 ~20–35ms 捕/编/解链路延迟 | 光标需等待屏幕合成、HEVC 编码、Wi-Fi 大帧队列与解码 | **P2 独立硬件光标通道**：新增 UDP `7893` 独立低延迟 `MSG_CURSOR` 通道（125Hz 采样+事件触发）与 `MSG_CURSOR_IMAGE` 系统指针形态/热点 PNG 缓存，Receiver 用置顶 `CALayer` 瞬时渲染，并在 Sender 菜单栏/面板提供一键开关 |
 
 ---
 
-## 4. 最新实测性能与剩余可优化项（2026-11-30 部署验证）
+## 4. 最新实测性能与已知限制（2026-11-30 部署验证）
 
-### 4.1 实测性能指标（`d0ac810` 上线后实测）
-- **Sender 端**：稳定锁定 `59.8 ~ 60.2 FPS`，拥塞保护可精准在编码前跳过（`skipped backpressure: 1`），无参考帧损坏。
+### 4.1 实测性能指标（`ebca0f0` 上线后实测）
+- **Sender 端**：稳定锁定 `59.8 ~ 60.3 FPS`，UDP `7893` 光标通道与背压跳过正常生效。
 - **Receiver 端（`[Receiver Stats]`）**：
-  - 渲染帧率：**`59.7 ~ 60.0 FPS`**
-  - 硬件解码耗时（含 `32BGRA IOSurface` 输出）：**`decodeMean = 3.26 ~ 3.41 ms`**（`decodeMax = 4.60 ~ 5.39 ms`）
-  - 传输抖动：`transitJitter = ~0 ~ 3 ms`（彻底消除此前 `FigVideoQueue` / `FIQCA` 的 66~542ms 队列积压）。
+  - 视频通道：`10.140.2.206:7892` 稳定 **`60.0 FPS`**，硬件解码+转 BGRA 耗时 **`decodeMean = 3.29 ~ 3.55 ms`**，传输抖动 `transitJitter = ~1 ~ 3 ms`。
+  - 光标通道：`UDP cursor channel ready -> 10.140.2.206:7893` 正常工作，跳过视频编码与解码，纯指针响应接近单程网络 + VSYNC 物理下限。
 
 ### 4.2 已知功能限制
+- **拖窗口轻微超前（独立光标固有特性）**：开启独立硬件光标后，快速拖动窗口时指针会比窗口画面超前约 10~15ms；可在 Sender 菜单栏或控制面板取消勾选 `独立硬件光标` 一键切回视频内嵌光标。
 - **跨屏拖拽 Firefox 窗口失败**：macOS 15 环境下，手工将 Firefox 等个别应用窗口直接拖入 `CGVirtualDisplay` 时，鼠标可过屏但窗口卡在边缘过不去；通过 AppleScript 修改窗口位置可成功跨屏。推测与 macOS Spaces / 虚拟屏边缘判定有关，需进一步排查。
-- **未使用的基础设施**：
-  - `MSG_CURSOR`（`0x04`）协议已定义但尚未实现独立低延迟光标通道。
-  - `Receiver/main.swift` 内直连目标 IP 硬编码为 `10.140.2.206:7892`（同时保留 Bonjour 兜底）。
+- **硬编码直连地址**：`Receiver/main.swift` 内直连目标 IP 硬编码为 `10.140.2.206`（同时保留 Bonjour 兜底）。
 
 ---
 
-## 5. 下一阶段可选优化路线（进阶打磨）
+## 5. 下一阶段可选优化路线
 
-- **P2（独立光标图层，将纯指针响应压至 ~3~5ms）**：
-  启用 `Transport.swift` 中预留的 `MSG_CURSOR (0x04)` 通道，Sender 关闭 `kCGDisplayStreamShowCursor` 并实时发送 10 字节 `CursorMessage`，Receiver 用置顶透明 `CALayer` 瞬时渲染光标，彻底绕开视频编解码与 16.6ms 画面扫描周期。
 - **P3（体验修复与工程完善）**：
   - 排查并修复 Firefox 等窗口无法手工拖拽跨入 `CGVirtualDisplay` 的问题（对比 Spaces 设置 `workspaces-auto-swoosh` 与虚拟屏坐标原点/重叠区域配置）。
   - 移除硬编码 IP `10.140.2.206`（改为优先读取配置/最近连接记录 + Bonjour 自动发现）。
