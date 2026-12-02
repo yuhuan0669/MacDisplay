@@ -368,6 +368,33 @@ func startServer() {
         }
     }
     listener.start(queue: .global())
+
+    // 1.0s TCP keepalive heartbeat when video stream is idle/paused so Receiver's 3.5s watchdog stays happy
+    let hbTimer = DispatchSource.makeTimerSource(queue: .global())
+    hbTimer.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(100))
+    hbTimer.setEventHandler {
+        let now = CFAbsoluteTimeGetCurrent()
+        clientsLock.lock()
+        let shouldPing = !clients.isEmpty && (now - lastTcpTxTime >= 0.9)
+        let snapshot = shouldPing ? clients : []
+        if shouldPing { lastTcpTxTime = now }
+        clientsLock.unlock()
+        for client in snapshot {
+            client.send(type: MSG_PING, payload: Data())
+        }
+    }
+    hbTimer.resume()
+    tcpHeartbeatTimer = hbTimer
+}
+
+private var tcpHeartbeatTimer: DispatchSourceTimer?
+private var lastTcpTxTime: CFAbsoluteTime = 0
+
+private func remoteHostKey(_ endpoint: NWEndpoint) -> String {
+    if case let .hostPort(host, _) = endpoint {
+        return "\(host)"
+    }
+    return "\(endpoint)"
 }
 
 // MARK: - Low-Latency Hardware Cursor Channel (UDP 7893 + Shape Cache)
@@ -398,11 +425,15 @@ func startCursorServer() {
         udpConn.stateUpdateHandler = { state in
             switch state {
             case .ready:
+                let newHost = remoteHostKey(udpConn.endpoint)
                 udpClientsLock.lock()
+                let stale = udpCursorClients.filter { $0 !== udpConn && remoteHostKey($0.endpoint) == newHost }
+                udpCursorClients.removeAll { $0 !== udpConn && remoteHostKey($0.endpoint) == newHost }
                 if !udpCursorClients.contains(where: { $0 === udpConn }) {
                     udpCursorClients.append(udpConn)
                 }
                 udpClientsLock.unlock()
+                stale.forEach { $0.cancel() }
                 os_log("UDP cursor client registered: %{public}@", String(describing: udpConn.endpoint))
                 cursorQueue.async {
                     pollAndSendCursor(force: true)
@@ -733,6 +764,7 @@ func startCapture() {
                             height: UInt32(capturedHeight), fps: 60)
     clientsLock.lock()
     let snapshot = clients
+    if !snapshot.isEmpty { lastTcpTxTime = CFAbsoluteTimeGetCurrent() }
     clientsLock.unlock()
     snapshot.forEach { $0.send(type: MSG_CONFIG, payload: cfg.data) }
 
@@ -901,6 +933,7 @@ func broadcastFrame(sampleBuffer: CMSampleBuffer) {
 
     clientsLock.lock()
     let snapshot = clients
+    if !snapshot.isEmpty { lastTcpTxTime = CFAbsoluteTimeGetCurrent() }
     clientsLock.unlock()
 
     for client in snapshot {

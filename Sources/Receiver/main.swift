@@ -410,6 +410,10 @@ class DisplayClient {
     private var lastLatencyResetTime: Double = 0
     private var lastLogTime: Double = 0
     private var isConnected = false
+    private let stateLock = NSLock()
+    private var isRestartScheduled = false
+    private var lastTcpRxTime: CFAbsoluteTime = 0
+    private var watchdogTimer: DispatchSourceTimer?
 
     init(videoView: VideoContainerView) {
         self.videoView = videoView
@@ -417,57 +421,72 @@ class DisplayClient {
     }
 
     func start() {
-        guard !isConnected && framed == nil else { return }
+        stateLock.lock()
+        isRestartScheduled = false
+        let alreadyActive = isConnected || framed != nil
+        stateLock.unlock()
+        guard !alreadyActive else { return }
 
-        // 1. Direct connection to MacBook IP (instant <1ms on LAN)
+        // 1. Direct connection to MacBook IP (instant <1ms on LAN, bypassing system proxies)
         let targetHost = "10.140.2.206"
-        let targetPort: UInt16 = 7892
-        print("Connecting directly to \(targetHost):\(targetPort)...")
-        fflush(stdout)
+        let targetPort: UInt16 = kVideoPort
+        os_log("Connecting directly (no-proxy) to %{public}@:%u...", targetHost, targetPort)
         connect(to: NWEndpoint.hostPort(host: NWEndpoint.Host(targetHost), port: NWEndpoint.Port(rawValue: targetPort)!))
 
         // 2. Start Bonjour browsing as fallback/discovery
         let params = makeLowLatencyTCPParameters()
         browser = NWBrowser(for: .bonjourWithTXTRecord(type: kServiceType, domain: kServiceDomain), using: params)
         browser?.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self = self, !self.isConnected, self.framed == nil else { return }
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let busy = self.isConnected || self.framed != nil
+            self.stateLock.unlock()
+            guard !busy else { return }
             if let result = results.first {
-                print("Discovered Bonjour service: \(result.endpoint)")
-                fflush(stdout)
+                os_log("Discovered Bonjour service: %{public}@", String(describing: result.endpoint))
                 self.connect(to: result.endpoint)
             }
         }
-        browser?.stateUpdateHandler = { state in
-            print("Browser: \(state)")
-            fflush(stdout)
-        }
+        browser?.stateUpdateHandler = { _ in }
         browser?.start(queue: .global())
     }
 
     private func connect(to endpoint: NWEndpoint) {
-        guard !isConnected, framed == nil else { return }
-        print("Initiating connection to \(endpoint)...")
-        fflush(stdout)
-        let conn = NWConnection(to: endpoint, using: makeLowLatencyTCPParameters())
-        let fc = FramedConnection(conn)
-        framed = fc
+        stateLock.lock()
+        let busy = isConnected || framed != nil
+        stateLock.unlock()
+        guard !busy, let cEndpoint = toCEndpoint(endpoint) else { return }
 
-        let timeoutWork = DispatchWorkItem { [weak self, weak conn] in
-            guard let self = self, !self.isConnected else { return }
-            print("Connection to \(endpoint) timed out, resetting...")
-            fflush(stdout)
-            conn?.cancel()
+        os_log("Initiating direct TCP connection to %{public}@...", String(describing: endpoint))
+        let rawConn = nw_connection_create(cEndpoint, makeNoProxyLowLatencyTCPParameters())
+        let fc = FramedConnection(rawConnection: rawConn)
+        stateLock.lock()
+        framed = fc
+        stateLock.unlock()
+
+        let timeoutWork = DispatchWorkItem { [weak self, weak fc] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let stillConnecting = !self.isConnected && (self.framed === fc)
+            self.stateLock.unlock()
+            guard stillConnecting else { return }
+            os_log("Connection to %{public}@ timed out, resetting...", String(describing: endpoint))
+            fc?.cancel()
             self.cleanupAndRestart()
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 3.0, execute: timeoutWork)
 
-        conn.stateUpdateHandler = { [weak self] state in
+        nw_connection_set_queue(rawConn, DispatchQueue.global())
+        nw_connection_set_state_changed_handler(rawConn) { [weak self, weak fc] state, err in
             guard let self = self else { return }
             switch state {
-            case .ready:
+            case nw_connection_state_ready:
                 timeoutWork.cancel()
+                self.stateLock.lock()
                 self.isConnected = true
-                os_log("Successfully connected to %{public}@", String(describing: endpoint))
+                self.lastTcpRxTime = CFAbsoluteTimeGetCurrent()
+                self.stateLock.unlock()
+                os_log("Successfully connected (direct no-proxy) to %{public}@", String(describing: endpoint))
                 DispatchQueue.main.async {
                     if let win = NSApplication.shared.windows.first,
                        let view = win.contentView,
@@ -482,42 +501,63 @@ class DisplayClient {
                 let udpHost: NWEndpoint.Host
                 if case let .hostPort(host, _) = endpoint {
                     udpHost = host
-                } else if case let .hostPort(host, _) = conn.currentPath?.remoteEndpoint,
-                          !String(describing: host).hasPrefix("127."),
-                          String(describing: host) != "::1" {
-                    udpHost = host
                 } else {
                     udpHost = NWEndpoint.Host("10.140.2.206")
                 }
                 self.startCursorUDP(host: udpHost)
+                self.startWatchdog(for: fc)
 
-                fc.startReceiving(handler: { [weak self] type, payload in
+                fc?.startReceiving(handler: { [weak self] type, payload in
                     self?.handle(type: type, payload: payload)
                 })
-            case .waiting(let err):
-                print("Connection waiting (\(endpoint)): \(err)")
-                fflush(stdout)
-            case .failed(let err):
+            case nw_connection_state_waiting:
+                os_log("Connection waiting (%{public}@): %{public}@", String(describing: endpoint), String(describing: err))
+            case nw_connection_state_failed, nw_connection_state_cancelled:
                 timeoutWork.cancel()
-                self.isConnected = false
-                print("Connection failed (\(endpoint)): \(err)")
-                fflush(stdout)
+                os_log("Connection ended (%{public}@) state=%d", String(describing: endpoint), Int32(state.rawValue))
                 self.cleanupAndRestart()
-            case .cancelled:
-                timeoutWork.cancel()
-                self.isConnected = false
-                print("Connection cancelled (\(endpoint))")
-                fflush(stdout)
-                self.cleanupAndRestart()
-            default: break
+            default:
+                break
             }
         }
-        conn.start(queue: .global())
+        nw_connection_start(rawConn)
+    }
+
+    private func startWatchdog(for fc: FramedConnection?) {
+        watchdogTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .global())
+        timer.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self, weak fc] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let active = self.isConnected && (self.framed === fc)
+            let idleSec = CFAbsoluteTimeGetCurrent() - self.lastTcpRxTime
+            self.stateLock.unlock()
+            if active && idleSec > 3.5 {
+                os_log("[Watchdog] No TCP data/heartbeat for %.1fs, forcing reconnect!", idleSec)
+                fc?.cancel()
+                self.cleanupAndRestart()
+            }
+        }
+        timer.resume()
+        watchdogTimer = timer
     }
 
     private func cleanupAndRestart() {
+        stateLock.lock()
+        if isRestartScheduled {
+            stateLock.unlock()
+            return
+        }
+        isRestartScheduled = true
         isConnected = false
+        let oldFramed = framed
         framed = nil
+        stateLock.unlock()
+
+        oldFramed?.cancel()
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
 
         udpKeepaliveTimer?.cancel()
         udpKeepaliveTimer = nil
@@ -548,7 +588,7 @@ class DisplayClient {
                 self.decompressionSession = nil
             }
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak self] in
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.8) { [weak self] in
             self?.start()
         }
     }
@@ -595,7 +635,13 @@ class DisplayClient {
     }
 
     private func handle(type: UInt8, payload: Data) {
+        stateLock.lock()
+        lastTcpRxTime = CFAbsoluteTimeGetCurrent()
+        stateLock.unlock()
+
         switch type {
+        case MSG_PING:
+            break
         case MSG_CONFIG:
             guard let cfg = DisplayConfig(data: payload) else { return }
             os_log("Config: %u×%u @%ufps", cfg.width, cfg.height, cfg.fps)

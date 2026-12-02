@@ -36,6 +36,47 @@ public func makeLowLatencyUDPParameters() -> NWParameters {
     return params
 }
 
+/// Creates C-level TCP nw_parameters_t with prefer_no_proxy=true so local/LAN traffic
+/// never detours through system SOCKS5/HTTP proxies (e.g. 127.0.0.1:7897).
+public func makeNoProxyLowLatencyTCPParameters() -> nw_parameters_t {
+    let tcp = nw_tcp_create_options()
+    nw_tcp_options_set_no_delay(tcp, true)
+    nw_tcp_options_set_enable_keepalive(tcp, true)
+    nw_tcp_options_set_keepalive_idle_time(tcp, 2)
+    nw_tcp_options_set_keepalive_interval(tcp, 1)
+
+    let p = nw_parameters_create()
+    let stack = nw_parameters_copy_default_protocol_stack(p)
+    nw_protocol_stack_set_transport_protocol(stack, tcp)
+    nw_parameters_set_prefer_no_proxy(p, true)
+    nw_parameters_set_fast_open_enabled(p, true)
+    nw_parameters_set_service_class(p, nw_service_class_responsive_data)
+    return p
+}
+
+/// Creates C-level UDP nw_parameters_t with prefer_no_proxy=true.
+public func makeNoProxyLowLatencyUDPParameters() -> nw_parameters_t {
+    let udp = nw_udp_create_options()
+    let p = nw_parameters_create()
+    let stack = nw_parameters_copy_default_protocol_stack(p)
+    nw_protocol_stack_set_transport_protocol(stack, udp)
+    nw_parameters_set_prefer_no_proxy(p, true)
+    nw_parameters_set_fast_open_enabled(p, true)
+    nw_parameters_set_service_class(p, nw_service_class_responsive_data)
+    return p
+}
+
+public func toCEndpoint(_ endpoint: NWEndpoint) -> nw_endpoint_t? {
+    switch endpoint {
+    case .hostPort(let host, let port):
+        return nw_endpoint_create_host("\(host)", "\(port.rawValue)")
+    case .service(let name, let type, let domain, _):
+        return nw_endpoint_create_bonjour_service(name, type, domain)
+    default:
+        return nil
+    }
+}
+
 // MARK: - Config Payload
 public struct DisplayConfig {
     public let width: UInt32
@@ -155,11 +196,16 @@ public struct CursorImageMessage {
 // MARK: - Framed Transport
 /// Wire format per message: [4-byte payload-len LE][1-byte type][payload]
 public final class FramedConnection {
-    public let connection: NWConnection
+    private enum Transport {
+        case swift(NWConnection)
+        case raw(nw_connection_t)
+    }
+
+    private let transport: Transport
     private var buf = Data()
     private let lock = NSLock()
 
-    // Backpressure tracker: number of MSG_VIDEO frames currently in flight in NWConnection
+    // Backpressure tracker: number of MSG_VIDEO frames currently in flight
     private let sendLock = NSLock()
     private var _pendingVideoSends: Int = 0
     public var pendingVideoSends: Int {
@@ -169,7 +215,20 @@ public final class FramedConnection {
     }
 
     public init(_ connection: NWConnection) {
-        self.connection = connection
+        self.transport = .swift(connection)
+    }
+
+    public init(rawConnection: nw_connection_t) {
+        self.transport = .raw(rawConnection)
+    }
+
+    public func cancel() {
+        switch transport {
+        case .swift(let conn):
+            conn.cancel()
+        case .raw(let conn):
+            nw_connection_cancel(conn)
+        }
     }
 
     public func send(type: UInt8, payload: Data, completion: ((NWError?) -> Void)? = nil) {
@@ -186,14 +245,32 @@ public final class FramedConnection {
             sendLock.unlock()
         }
 
-        connection.send(content: msg, completion: .contentProcessed { [weak self] error in
-            if isVideo, let self = self {
-                self.sendLock.lock()
-                self._pendingVideoSends = max(0, self._pendingVideoSends - 1)
-                self.sendLock.unlock()
+        switch transport {
+        case .swift(let conn):
+            conn.send(content: msg, completion: .contentProcessed { [weak self] error in
+                if isVideo, let self = self {
+                    self.sendLock.lock()
+                    self._pendingVideoSends = max(0, self._pendingVideoSends - 1)
+                    self.sendLock.unlock()
+                }
+                completion?(error)
+            })
+        case .raw(let conn):
+            let dd = msg.withUnsafeBytes { DispatchData(bytes: $0) } as __DispatchData
+            nw_connection_send(conn, dd, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true) { [weak self] nwErr in
+                if isVideo, let self = self {
+                    self.sendLock.lock()
+                    self._pendingVideoSends = max(0, self._pendingVideoSends - 1)
+                    self.sendLock.unlock()
+                }
+                if let err = nwErr {
+                    let code = nw_error_get_error_code(err)
+                    completion?(.posix(POSIXErrorCode(rawValue: code) ?? .EIO))
+                } else {
+                    completion?(nil)
+                }
             }
-            completion?(error)
-        })
+        }
     }
 
     public func startReceiving(handler: @escaping (UInt8, Data) -> Void) {
@@ -201,19 +278,40 @@ public final class FramedConnection {
     }
 
     private func receive(handler: @escaping (UInt8, Data) -> Void) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1_048_576) {
-            [weak self] data, _, isDone, error in
-            guard let self = self else { return }
-            if let d = data, !d.isEmpty {
-                self.lock.lock()
-                self.buf.append(d)
-                self.lock.unlock()
-                self.drain(handler: handler)
+        switch transport {
+        case .swift(let conn):
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 1_048_576) {
+                [weak self] data, _, isDone, error in
+                guard let self = self else { return }
+                if let d = data, !d.isEmpty {
+                    self.lock.lock()
+                    self.buf.append(d)
+                    self.lock.unlock()
+                    self.drain(handler: handler)
+                }
+                if !isDone && error == nil {
+                    self.receive(handler: handler)
+                } else if isDone || error != nil {
+                    conn.cancel()
+                }
             }
-            if !isDone && error == nil {
-                self.receive(handler: handler)
-            } else if isDone || error != nil {
-                self.connection.cancel()
+        case .raw(let conn):
+            nw_connection_receive(conn, 1, 1_048_576) { [weak self] content, _, isComplete, error in
+                guard let self = self else { return }
+                if let dd = content {
+                    let d = Data(dd as DispatchData)
+                    if !d.isEmpty {
+                        self.lock.lock()
+                        self.buf.append(d)
+                        self.lock.unlock()
+                        self.drain(handler: handler)
+                    }
+                }
+                if !isComplete && error == nil {
+                    self.receive(handler: handler)
+                } else if isComplete || error != nil {
+                    nw_connection_cancel(conn)
+                }
             }
         }
     }
