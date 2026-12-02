@@ -196,6 +196,7 @@ public struct CursorImageMessage {
 // MARK: - Framed Transport
 /// Wire format per message: [4-byte payload-len LE][1-byte type][payload]
 public final class FramedConnection {
+    private static let defaultMessageContext = nw_content_context_create("macdisplay.msg")
     private enum Transport {
         case swift(NWConnection)
         case raw(nw_connection_t)
@@ -257,7 +258,7 @@ public final class FramedConnection {
             })
         case .raw(let conn):
             let dd = msg.withUnsafeBytes { DispatchData(bytes: $0) } as __DispatchData
-            nw_connection_send(conn, dd, NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT, true) { [weak self] nwErr in
+            nw_connection_send(conn, dd, FramedConnection.defaultMessageContext, true) { [weak self] nwErr in
                 if isVideo, let self = self {
                     self.sendLock.lock()
                     self._pendingVideoSends = max(0, self._pendingVideoSends - 1)
