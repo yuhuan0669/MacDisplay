@@ -24,20 +24,19 @@ public func makeLowLatencyTCPParameters() -> NWParameters {
     tcpOptions.keepaliveInterval = 1         // 1 second
 
     let params = NWParameters(tls: nil, tcp: tcpOptions)
-    params.allowFastOpen = true
     params.serviceClass = .responsiveData    // Low-latency priority traffic
     return params
 }
 
 public func makeLowLatencyUDPParameters() -> NWParameters {
     let params = NWParameters.udp
-    params.allowFastOpen = true
     params.serviceClass = .responsiveData
     return params
 }
 
 /// Creates C-level TCP nw_parameters_t with prefer_no_proxy=true so local/LAN traffic
 /// never detours through system SOCKS5/HTTP proxies (e.g. 127.0.0.1:7897).
+/// NOTE: Do NOT enable TCP Fast Open (TFO) — it causes 2s channel-flow stalls on macOS LAN!
 public func makeNoProxyLowLatencyTCPParameters() -> nw_parameters_t {
     let tcp = nw_tcp_create_options()
     nw_tcp_options_set_no_delay(tcp, true)
@@ -49,7 +48,6 @@ public func makeNoProxyLowLatencyTCPParameters() -> nw_parameters_t {
     let stack = nw_parameters_copy_default_protocol_stack(p)
     nw_protocol_stack_set_transport_protocol(stack, tcp)
     nw_parameters_set_prefer_no_proxy(p, true)
-    nw_parameters_set_fast_open_enabled(p, true)
     nw_parameters_set_service_class(p, nw_service_class_responsive_data)
     return p
 }
@@ -61,7 +59,6 @@ public func makeNoProxyLowLatencyUDPParameters() -> nw_parameters_t {
     let stack = nw_parameters_copy_default_protocol_stack(p)
     nw_protocol_stack_set_transport_protocol(stack, udp)
     nw_parameters_set_prefer_no_proxy(p, true)
-    nw_parameters_set_fast_open_enabled(p, true)
     nw_parameters_set_service_class(p, nw_service_class_responsive_data)
     return p
 }
