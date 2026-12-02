@@ -1,7 +1,7 @@
 # MacDisplay 项目交接文档
 
-**最后更新**：2026-11-30  
-**GitHub 仓库**：`git@github.com:yuhuan0669/MacDisplay.git`（已部署 `P0 + P1 + P2`：零积压视频直出 + TCP 背压 + 独立 UDP 硬件光标通道）  
+**最后更新**：2026-12-01  
+**GitHub 仓库**：`git@github.com:yuhuan0669/MacDisplay.git`（已部署代理绕过 + 3.5s 断流自愈 + `P0 + P1 + P2`）  
 **本地工程目录**：`/Users/ben/MacDisplay`  
 **Google Drive 同步目录**：`/Users/ben/aiws/gcloud/antigravity/daily/MacDisplay/`
 
@@ -65,7 +65,8 @@ MacDisplay/
 | `cfa829b` | Receiver 重连黑屏/收不到流 | 新连接建立时未收到 VPS/SPS/PPS | `NWConnection` 进入 `.ready` 及每个关键帧时主动重发 `MSG_FORMAT` |
 | `f399791` | 71%~78% 丢帧、单帧滞留 416ms | `hostClock + 20ms` 导致 burst 帧 PTS 碰撞 | 改为 60Hz 对齐 PTS 步进，解决了丢帧但引入了队列棘轮积压 |
 | **`d0ac810`** | 鼠标有明显拖尾延迟（`FigVideoQueue` 积压 4~26 帧 / 66~542ms） | `AVSampleBufferDisplayLayer` 未来 PTS 步进遇到 Wi-Fi 突发只进不退；Sender 无背压且每秒发大 I 帧 | **P0+P1 重构**：Receiver 改用 `VTDecompressionSession` 硬解 (`32BGRA IOSurface`) + `CALayer` 零积压直出；Sender 接入 `pendingVideoSends >= 2` 预编码背压与 `MaxKeyFrameInterval=300` |
-| **`ebca0f0`（当前）** | 视频内嵌光标仍有 ~20–35ms 捕/编/解链路延迟 | 光标需等待屏幕合成、HEVC 编码、Wi-Fi 大帧队列与解码 | **P2 独立硬件光标通道**：新增 UDP `7893` 独立低延迟 `MSG_CURSOR` 通道（125Hz 采样+事件触发）与 `MSG_CURSOR_IMAGE` 系统指针形态/热点 PNG 缓存，Receiver 用置顶 `CALayer` 瞬时渲染，并在 Sender 菜单栏/面板提供一键开关 |
+| **`ebca0f0`** | 视频内嵌光标仍有 ~20–35ms 捕/编/解链路延迟 | 光标需等待屏幕合成、HEVC 编码、Wi-Fi 大帧队列与解码 | **P2 独立硬件光标通道**：新增 UDP `7893` 独立低延迟 `MSG_CURSOR` 通道（125Hz 采样+事件触发）与 `MSG_CURSOR_IMAGE` 系统指针形态/热点 PNG 缓存，Receiver 用置顶 `CALayer` 瞬时渲染，并在 Sender 菜单栏/面板提供一键开关 |
+| **`8d465da`（当前）** | 重启/休眠后 iMac 投屏假死卡住 1~2 分钟 | iMac 系统代理（`127.0.0.1:7897` SOCKS5）未豁免 `10.0.0.0/8` 劫持了局域网 TCP；TFO 引发 `channel-flow` 2 秒超时；缺少断流看门狗 | 改用 `nw_connection_t` + `nw_parameters_set_prefer_no_proxy(true)` 并禁用 TFO 强制直连；Sender 每秒空闲心跳 + Receiver `3.5s` 看门狗自愈 + 同 IP UDP 句柄去重 |
 
 ---
 
