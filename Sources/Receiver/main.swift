@@ -26,9 +26,6 @@ struct CachedCursorImage {
 class VideoContainerView: NSView {
     let videoLayer = CALayer()
     let cursorLayer = CALayer()
-    var floatingBar: NSView!
-    var floatingScaleBtn: NSButton!
-    var floatingCloseBtn: NSButton!
     var isStretched = false
 
     private var videoWidth: CGFloat = 2560
@@ -58,8 +55,6 @@ class VideoContainerView: NSView {
         videoLayer.addSublayer(cursorLayer)
 
         layer?.addSublayer(videoLayer)
-
-        setupFloatingControls()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -176,42 +171,13 @@ class VideoContainerView: NSView {
         }
     }
 
-    func setupFloatingControls() {
-        floatingBar = NSView(frame: NSRect(x: bounds.width - 180, y: bounds.height - 50, width: 165, height: 38))
-        floatingBar.autoresizingMask = [.minXMargin, .minYMargin]
-        floatingBar.wantsLayer = true
-        floatingBar.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.65).cgColor
-        floatingBar.layer?.cornerRadius = 19
-        floatingBar.layer?.masksToBounds = true
-
-        floatingScaleBtn = NSButton(title: "填满屏幕", target: self, action: #selector(toggleScaleMode))
-        floatingScaleBtn.bezelStyle = .inline
-        floatingScaleBtn.font = .systemFont(ofSize: 12, weight: .medium)
-        floatingScaleBtn.frame = NSRect(x: 10, y: 5, width: 70, height: 28)
-        floatingBar.addSubview(floatingScaleBtn)
-
-        floatingCloseBtn = NSButton(title: "退出 ✕", target: self, action: #selector(closeApp))
-        floatingCloseBtn.bezelStyle = .inline
-        floatingCloseBtn.font = .systemFont(ofSize: 12, weight: .medium)
-        floatingCloseBtn.frame = NSRect(x: 88, y: 5, width: 68, height: 28)
-        floatingBar.addSubview(floatingCloseBtn)
-
-        addSubview(floatingBar)
-    }
-
     @objc func closeApp() {
         NSApp.terminate(nil)
     }
 
     @objc func toggleScaleMode() {
         isStretched.toggle()
-        if isStretched {
-            videoLayer.contentsGravity = .resize
-            floatingScaleBtn.title = "等比居中"
-        } else {
-            videoLayer.contentsGravity = .resizeAspect
-            floatingScaleBtn.title = "填满屏幕"
-        }
+        videoLayer.contentsGravity = isStretched ? .resize : .resizeAspect
         layoutCursorLayer()
     }
 
@@ -229,14 +195,12 @@ class VideoContainerView: NSView {
     @objc func setAspect() {
         isStretched = false
         videoLayer.contentsGravity = .resizeAspect
-        floatingScaleBtn.title = "填满屏幕"
         layoutCursorLayer()
     }
 
     @objc func setStretch() {
         isStretched = true
         videoLayer.contentsGravity = .resize
-        floatingScaleBtn.title = "等比居中"
         layoutCursorLayer()
     }
 
